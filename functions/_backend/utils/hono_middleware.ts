@@ -1,0 +1,688 @@
+﻿import type { Context } from 'hono'
+import type { Database } from './supabase.types.ts'
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { getClaimsFromJWT, honoFactory, quickError, simpleRateLimit } from './hono.ts'
+import { cloudlog } from './logging.ts'
+import { closeClient, getDrizzleClient, getPgClient, logPgError } from './pg.ts'
+import * as schema from './postgres_schema.ts'
+import { isAPIKeyRateLimited, isIPRateLimited, recordAPIKeyUsage, recordFailedAuth } from './rate_limit.ts'
+import { buildRateLimitInfo } from './rateLimitInfo.ts'
+import { checkKey, checkKeyById, supabaseAdmin } from './supabase.ts'
+
+// =============================================================================
+// RBAC Context Middleware
+// =============================================================================
+
+interface RbacContextOptions {
+  orgIdResolver?: (c: Context) => string | null | Promise<string | null>
+}
+
+async function getAppIdFromRequest(c: Context) {
+  const queryAppId = c.req.query('app_id')
+  if (queryAppId) {
+    return queryAppId
+  }
+  const body = await c.req.raw.clone().json().catch(() => ({ app_id: null })) as { app_id: string | null }
+  return body.app_id ?? null
+}
+
+async function fetchOrgIdFromAppId(c: Context, appId: string) {
+  let pgClient
+  try {
+    pgClient = getPgClient(c, true)
+    const drizzleClient = getDrizzleClient(pgClient)
+    const appResult = await drizzleClient
+      .select({ ownerOrg: schema.apps.owner_org })
+      .from(schema.apps)
+      .where(eq(schema.apps.app_id, appId))
+      .limit(1)
+    if (appResult.length > 0 && appResult[0].ownerOrg) {
+      return appResult[0].ownerOrg
+    }
+  }
+  catch (e) {
+    logPgError(c, 'middlewareRbacContext:resolveAppOrg', e)
+  }
+  finally {
+    if (pgClient) {
+      await closeClient(c, pgClient)
+    }
+  }
+  return null
+}
+
+async function resolveOrgIdForRbac(c: Context, options?: RbacContextOptions) {
+  if (options?.orgIdResolver) {
+    const orgId = await Promise.resolve(options.orgIdResolver(c))
+    if (orgId) {
+      return orgId
+    }
+  }
+
+  const appId = await getAppIdFromRequest(c)
+  if (!appId) {
+    return null
+  }
+
+  return fetchOrgIdFromAppId(c, appId)
+}
+
+async function setRbacContextForOrg(c: Context, orgId: string) {
+  c.set('resolvedOrgId', orgId)
+  let pgClient
+  try {
+    pgClient = getPgClient(c, true)
+    const drizzleClient = getDrizzleClient(pgClient)
+    const result = await drizzleClient.execute(
+      sql`SELECT public.rbac_is_enabled_for_org(${orgId}::uuid) as enabled`,
+    )
+    const enabled = (result.rows[0] as any)?.enabled === true
+    c.set('rbacEnabled', enabled)
+
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'middlewareRbacContext: resolved',
+      orgId,
+      rbacEnabled: enabled,
+    })
+  }
+  catch (e) {
+    logPgError(c, 'middlewareRbacContext:checkRbacEnabled', e)
+    c.set('rbacEnabled', false)
+  }
+  finally {
+    if (pgClient) {
+      await closeClient(c, pgClient)
+    }
+  }
+}
+
+function setRbacContextLegacy(c: Context) {
+  c.set('rbacEnabled', false)
+  cloudlog({
+    requestId: c.get('requestId'),
+    message: 'middlewareRbacContext: no orgId resolved, defaulting to legacy',
+  })
+}
+
+/**
+ * Middleware that resolves and caches the RBAC feature flag for the current org.
+ * Should be used after authentication middleware and when orgId is known.
+ *
+ * Usage:
+ *   app.use('/app/*', middlewareV2(['all']), middlewareRbacContext())
+ *
+ * After this middleware runs:
+ *   - c.get('rbacEnabled') - boolean indicating if RBAC is enabled for the org
+ *   - c.get('resolvedOrgId') - the resolved org ID (if provided)
+ */
+export function middlewareRbacContext(options?: RbacContextOptions) {
+  return honoFactory.createMiddleware(async (c, next) => {
+    const orgId = await resolveOrgIdForRbac(c, options)
+    if (orgId) {
+      await setRbacContextForOrg(c, orgId)
+    }
+    else {
+      setRbacContextLegacy(c)
+    }
+
+    await next()
+  })
+}
+
+// TODO: make universal middleware who
+//  Accept authorization header (JWT)
+//  Accept appkey header (legacy apikey header name for CLI)
+//  Accept x-api-key header (new apikey header name for CLI + public api)
+//  Accept x-limited-key-id header (subkey id, for whitelabel api, only work in combination with x-api-key)
+// It takes rights as an argument, so it can be used in public and private api
+// It sets apikey, appkey, subkey to the context
+// It throws an error if the apikey is invalid
+// It throws an error if the subkey is invalid
+// It throws an error if the apikey is invalid and the subkey is invalid
+// It throws an error if the apikey is invalid and the subkey is invalid
+// It throws an error if no apikey or subkey is provided
+// It throws an error if the rights are invalid
+
+function isUUID(str: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)
+}
+
+function maskSecret(value?: string | null) {
+  if (!value) {
+    return undefined
+  }
+  return `${value.slice(0, 8)}...`
+}
+
+/**
+ * SQL condition for non-expired API keys: expires_at IS NULL OR expires_at > now()
+ */
+const notExpiredCondition = or(
+  isNull(schema.apikeys.expires_at),
+  sql`${schema.apikeys.expires_at} > now()`,
+)
+
+// Type for the find_apikey_by_value result
+type FindApikeyByValueResult = {
+  id: number
+  created_at: string | null
+  user_id: string
+  key: string | null
+  key_hash: string | null
+  mode: Database['public']['Enums']['key_mode'] | null
+  updated_at: string | null
+  name: string
+  limited_to_orgs: string[] | null
+  limited_to_apps: string[] | null
+  expires_at: string | null
+} & Record<string, unknown>
+
+/**
+ * Check API key using Postgres/Drizzle instead of Supabase SDK
+ * Uses find_apikey_by_value SQL function to look up both plain-text and hashed keys
+ */
+async function checkKeyPg(
+  _c: Context,
+  keyString: string,
+  rights: Database['public']['Enums']['key_mode'][],
+  drizzleClient: ReturnType<typeof getDrizzleClient>,
+): Promise<Database['public']['Tables']['apikeys']['Row'] | null> {
+  try {
+    // Use find_apikey_by_value SQL function to look up both plain-text and hashed keys
+    const result = await drizzleClient.execute<FindApikeyByValueResult>(
+      sql`SELECT * FROM find_apikey_by_value(${keyString})`,
+    )
+
+    const apiKey = result.rows[0]
+    if (!apiKey) {
+      cloudlog({ requestId: _c.get('requestId'), message: 'Invalid apikey (pg)', keyStringPrefix: keyString?.substring(0, 8), rights })
+      return null
+    }
+
+    // Check if mode is allowed (NULL mode = RBAC-managed, always passes mode check)
+    if (apiKey.mode !== null && !rights.includes(apiKey.mode)) {
+      cloudlog({ requestId: _c.get('requestId'), message: 'Invalid apikey mode (pg)', keyStringPrefix: keyString?.substring(0, 8), rights, mode: apiKey.mode })
+      return null
+    }
+
+    // Check if key is expired
+    if (apiKey.expires_at && new Date(apiKey.expires_at) < new Date()) {
+      cloudlog({ requestId: _c.get('requestId'), message: 'Apikey expired (pg)', keyStringPrefix: keyString?.substring(0, 8) })
+      return null
+    }
+
+    // Convert to the expected format
+    return {
+      id: apiKey.id,
+      created_at: apiKey.created_at,
+      user_id: apiKey.user_id,
+      key: apiKey.key,
+      mode: apiKey.mode,
+      updated_at: apiKey.updated_at,
+      name: apiKey.name,
+      limited_to_orgs: apiKey.limited_to_orgs || [],
+      limited_to_apps: apiKey.limited_to_apps || [],
+      expires_at: apiKey.expires_at,
+    } as Database['public']['Tables']['apikeys']['Row']
+  }
+  catch (e: unknown) {
+    logPgError(_c, 'checkKeyPg', e)
+    return null
+  }
+}
+
+/**
+ * Check API key by ID using Postgres/Drizzle instead of Supabase SDK
+ * Expiration is checked directly in SQL query - no JS check needed
+ */
+async function checkKeyByIdPg(
+  _c: Context,
+  id: number,
+  rights: Database['public']['Enums']['key_mode'][],
+  drizzleClient: ReturnType<typeof getDrizzleClient>,
+  expectedUserId?: string,
+): Promise<Database['public']['Tables']['apikeys']['Row'] | null> {
+  try {
+    const conditions = [
+      eq(schema.apikeys.id, id),
+      or(isNull(schema.apikeys.mode), inArray(schema.apikeys.mode, rights)),
+      notExpiredCondition,
+    ]
+    if (expectedUserId) {
+      conditions.push(eq(schema.apikeys.user_id, expectedUserId))
+    }
+    // Expiration check is done in SQL: expires_at IS NULL OR expires_at > now()
+    const result = await drizzleClient
+      .select()
+      .from(schema.apikeys)
+      .where(and(
+        ...conditions,
+      ))
+      .limit(1)
+      .then(data => data[0])
+
+    if (!result) {
+      return null
+    }
+
+    // Convert to the expected format, ensuring arrays are properly handled
+    return {
+      id: result.id,
+      created_at: result.created_at?.toISOString() || null,
+      user_id: result.user_id,
+      key: result.key,
+      mode: result.mode,
+      updated_at: result.updated_at?.toISOString() || null,
+      name: result.name,
+      limited_to_orgs: result.limited_to_orgs || [],
+      limited_to_apps: result.limited_to_apps || [],
+      expires_at: result.expires_at?.toISOString() || null,
+    } as Database['public']['Tables']['apikeys']['Row']
+  }
+  catch (e: unknown) {
+    logPgError(_c, 'checkKeyByIdPg', e)
+    return null
+  }
+}
+
+/**
+ * Parses and validates the x-limited-key-id header.
+ *
+ * Empty or malformed header values are treated as failed auth attempts so they
+ * participate in the IP throttling flow like other invalid credentials.
+ *
+ * @param c - Hono context used to read headers and record failed auth attempts.
+ * @returns The parsed subkey id when present and valid, otherwise null.
+ */
+async function getSubkeyId(c: Context) {
+  if (!c.req.raw.headers.has('x-limited-key-id')) {
+    return null
+  }
+
+  const headerValue = c.req.header('x-limited-key-id') ?? ''
+  if (!/^[1-9]\d*$/.test(headerValue)) {
+    await recordFailedAuth(c)
+    return quickError(401, 'invalid_subkey', 'Invalid x-limited-key-id')
+  }
+
+  const subkeyId = Number(headerValue)
+  if (!Number.isSafeInteger(subkeyId)) {
+    await recordFailedAuth(c)
+    return quickError(401, 'invalid_subkey', 'Invalid x-limited-key-id')
+  }
+
+  return subkeyId
+}
+
+/**
+ * Persists the authenticated API key on the context for downstream middleware.
+ *
+ * @param c - Hono context used to store auth data.
+ * @param apikey - The row representing the authenticated API key.
+ * @param keyString - The raw API key string that was provided.
+ */
+function setApiKeyAuthContext(c: Context, apikey: Database['public']['Tables']['apikeys']['Row'], keyString: string) {
+  c.set('auth', {
+    userId: apikey.user_id,
+    authType: 'apikey',
+    apikey,
+    jwt: null,
+  })
+  c.set('apikey', apikey)
+  c.set('parentApikey', apikey)
+  c.set('appkey', keyString)
+}
+
+/**
+ * Overrides the context auth payload with the subkey and its owning user id.
+ *
+ * @param c - Hono context used to store auth data.
+ * @param userId - The owner of the parent API key.
+ * @param subkey - The row representing the validated subkey.
+ * @param subkeySecret - The plaintext subkey secret to propagate to downstream checks.
+ */
+function setSubkeyAuthContext(c: Context, userId: string, subkey: Database['public']['Tables']['apikeys']['Row'], subkeySecret: string) {
+  c.set('auth', {
+    userId,
+    authType: 'apikey',
+    apikey: subkey,
+    jwt: null,
+  })
+  c.set('apikey', subkey)
+  c.set('subkey', subkey)
+  c.set('appkey', subkeySecret)
+}
+
+/**
+ * Returns true when a subkey explicitly limits access to zero apps and zero orgs.
+ *
+ * @param subkey - The row representing the subkey to evaluate.
+ * @returns True when both app and org limit lists are empty.
+ */
+function hasEmptySubkeyLimits(subkey: Database['public']['Tables']['apikeys']['Row']) {
+  const apps = subkey.limited_to_apps
+  const orgs = subkey.limited_to_orgs
+  return Array.isArray(apps) && apps.length === 0 && Array.isArray(orgs) && orgs.length === 0
+}
+
+/**
+ * Ensures the subkey enforces at least one organization or application limit.
+ *
+ * @param c - Hono context used for logging.
+ * @param subkey - The candidate subkey row.
+ * @returns quickError response when invalid limits are detected, otherwise null.
+ */
+function validateSubkeyLimits(c: Context, subkey: Database['public']['Tables']['apikeys']['Row']) {
+  if (hasEmptySubkeyLimits(subkey)) {
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'Invalid subkey, no limited apps or orgs',
+      subkeyId: subkey.id,
+      subkeyUserId: subkey.user_id,
+    })
+    return quickError(401, 'invalid_subkey', 'Invalid subkey, no limited apps or orgs')
+  }
+  return null
+}
+
+/**
+ * Rejects hashed-only subkeys because downstream SQL/RLS paths still require a
+ * plaintext key string and would otherwise fall back to the parent API key.
+ *
+ * @param c - Hono context used for logging.
+ * @param subkey - The candidate subkey row.
+ * @throws quickError when the subkey cannot be safely represented.
+ */
+function assertSubkeyHasPlaintextSecret(
+  c: Context,
+  subkey: Database['public']['Tables']['apikeys']['Row'],
+): asserts subkey is Database['public']['Tables']['apikeys']['Row'] & { key: string } {
+  if (!subkey.key) {
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'Invalid hashed subkey, cannot propagate subkey auth context',
+      subkeyId: subkey.id,
+      subkeyUserId: subkey.user_id,
+    })
+    quickError(401, 'invalid_subkey', 'Invalid subkey')
+  }
+}
+
+/**
+ * Verifies that a subkey belongs to the same user as its parent API key.
+ *
+ * @param c - Hono context used for logging.
+ * @param subkey - The subkey row.
+ * @param apikey - The parent API key row.
+ * @returns quickError response when the user IDs differ, otherwise null.
+ */
+function validateSubkeyUser(c: Context, subkey: Database['public']['Tables']['apikeys']['Row'], apikey: Database['public']['Tables']['apikeys']['Row']) {
+  if (subkey.user_id !== apikey.user_id) {
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'Subkey user_id does not match apikey user_id',
+      subkeyId: subkey.id,
+      subkeyUserId: subkey.user_id,
+      apikeyId: apikey.id,
+      apikeyUserId: apikey.user_id,
+    })
+    return quickError(401, 'invalid_subkey', 'Invalid subkey')
+  }
+  return null
+}
+
+function resolveAuthHeaders(c: Context) {
+  let jwt = c.req.header('authorization')
+  let appkey = c.req.header('appkey') ?? c.req.header('x-api-key')
+
+  if (jwt && isUUID(jwt)) {
+    cloudlog({ requestId: c.get('requestId'), message: 'Setting apikey in appkey_string', jwtPrefix: maskSecret(jwt) })
+    appkey = jwt
+    jwt = undefined
+  }
+
+  return { jwt, appkey }
+}
+
+function resolveKeyHeaders(c: Context) {
+  const appkeyString = c.req.header('appkey')
+  const apikeyString = c.req.header('authorization')
+  const key = appkeyString ?? apikeyString
+  return { appkeyString, apikeyString, key }
+}
+
+async function resolveApiKey(
+  c: Context,
+  key: string,
+  rights: Database['public']['Enums']['key_mode'][],
+  usePostgres: boolean,
+) {
+  if (!usePostgres) {
+    return checkKey(c, key, supabaseAdmin(c), rights)
+  }
+
+  let pgClient: ReturnType<typeof getPgClient> | null = null
+  try {
+    pgClient = getPgClient(c, true)
+    const drizzleClient = getDrizzleClient(pgClient)
+    return await checkKeyPg(c, key, rights, drizzleClient)
+  }
+  finally {
+    if (pgClient) {
+      await closeClient(c, pgClient)
+    }
+  }
+}
+
+async function resolveSubkey(
+  c: Context,
+  subkeyId: number,
+  rights: Database['public']['Enums']['key_mode'][],
+  usePostgres: boolean,
+  expectedUserId?: string,
+) {
+  if (!usePostgres) {
+    return checkKeyById(c, subkeyId, supabaseAdmin(c), rights, expectedUserId)
+  }
+
+  let subkeyPgClient: ReturnType<typeof getPgClient> | null = null
+  try {
+    subkeyPgClient = getPgClient(c, true)
+    const drizzleClient = getDrizzleClient(subkeyPgClient)
+    return await checkKeyByIdPg(c, subkeyId, rights, drizzleClient, expectedUserId)
+  }
+  finally {
+    if (subkeyPgClient) {
+      await closeClient(c, subkeyPgClient)
+    }
+  }
+}
+
+/**
+ * Authenticates an API key string, performs rate limiting, and optionally resolves a matching subkey.
+ *
+ * @param c - Hono context used for logging and auth storage.
+ * @param appkeyString - The key string provided in appkey or authorization headers.
+ * @param rights - Required key modes for the request.
+ * @returns quickError when authentication fails or undefined when authentication succeeds.
+ */
+async function foundAPIKey(c: Context, appkeyString: string, rights: Database['public']['Enums']['key_mode'][]) {
+  const subkey_id = await getSubkeyId(c)
+
+  cloudlog({ requestId: c.get('requestId'), message: 'Capgkey provided', appkeyPrefix: maskSecret(appkeyString) })
+  const apikey = await resolveApiKey(c, appkeyString, rights, false)
+  if (!apikey) {
+    cloudlog({ requestId: c.get('requestId'), message: 'Invalid apikey', appkeyPrefix: maskSecret(appkeyString), rights })
+    // Record failed auth attempt - await to ensure accurate counting
+    await recordFailedAuth(c)
+    return quickError(401, 'invalid_apikey', 'Invalid apikey')
+  }
+
+  // Record API usage first, then check if rate limited
+  await recordAPIKeyUsage(c, apikey.id)
+
+  // Check if API key is rate limited after recording usage
+  const apiKeyRateLimited = await isAPIKeyRateLimited(c, apikey.id)
+  if (apiKeyRateLimited.limited) {
+    return simpleRateLimit({ reason: 'api_key_rate_limit_exceeded', apikey_id: apikey.id, ...buildRateLimitInfo(apiKeyRateLimited.resetAt) })
+  }
+
+  // Store the original key string for hashed key authentication
+  // This is needed because hashed keys have key=null in the database
+  setApiKeyAuthContext(c, apikey, appkeyString)
+  if (subkey_id !== null) {
+    cloudlog({ requestId: c.get('requestId'), message: 'Subkey id provided', subkey_id })
+    const subkey = await resolveSubkey(c, subkey_id, rights, false, apikey.user_id)
+    if (!subkey) {
+      cloudlog({ requestId: c.get('requestId'), message: 'Invalid subkey', subkey_id })
+      return quickError(401, 'invalid_subkey', 'Invalid subkey')
+    }
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'Subkey resolved',
+      subkeyId: subkey.id,
+      subkeyUserId: subkey.user_id,
+    })
+    const userError = validateSubkeyUser(c, subkey, apikey)
+    if (userError) {
+      return userError
+    }
+    const limitError = validateSubkeyLimits(c, subkey)
+    if (limitError) {
+      return limitError
+    }
+    assertSubkeyHasPlaintextSecret(c, subkey)
+    setSubkeyAuthContext(c, apikey.user_id, subkey, subkey.key)
+  }
+}
+
+async function foundJWT(c: Context, jwt: string) {
+  cloudlog({ requestId: c.get('requestId'), message: 'JWT provided', jwtPrefix: maskSecret(jwt) })
+
+  // Decode JWT claims via Supabase Auth `getClaims()`.
+  const claims = await getClaimsFromJWT(c, jwt)
+  if (!claims || !claims.sub) {
+    cloudlog({ requestId: c.get('requestId'), message: 'Invalid JWT claims' })
+    // Record failed auth attempt - await to ensure accurate counting
+    await recordFailedAuth(c)
+    return quickError(401, 'invalid_jwt', 'Invalid JWT')
+  }
+
+  c.set('auth', {
+    userId: claims.sub,
+    authType: 'jwt',
+    jwt,
+    apikey: null,
+  })
+}
+
+export function middlewareV2(rights: Database['public']['Enums']['key_mode'][]) {
+  return honoFactory.createMiddleware(async (c, next) => {
+    // Check if IP is rate limited due to failed auth attempts
+    const ipRateLimited = await isIPRateLimited(c)
+    if (ipRateLimited.limited) {
+      return simpleRateLimit({ reason: 'too_many_failed_auth_attempts', ...buildRateLimitInfo(ipRateLimited.resetAt) })
+    }
+
+    const { jwt, appkey } = resolveAuthHeaders(c)
+    if (jwt) {
+      const res = await foundJWT(c, jwt)
+      if (res) {
+        return res
+      }
+    }
+    else if (appkey) {
+      const res = await foundAPIKey(c, appkey, rights)
+      if (res) {
+        return res
+      }
+    }
+    else {
+      cloudlog({ requestId: c.get('requestId'), message: 'No apikey or subkey provided' })
+      // Record failed auth attempt - await to ensure accurate counting
+      await recordFailedAuth(c)
+      return quickError(401, 'no_jwt_apikey_or_subkey', 'No JWT, apikey or subkey provided')
+    }
+    await next()
+  })
+}
+
+/**
+ * Middleware factory that validates API keys and optional subkeys, enforcing rate limits and expected rights.
+ *
+ * @param rights - Required key modes for the route.
+ * @param usePostgres - When true, performs key lookups via Postgres instead of Supabase client.
+ */
+export function middlewareKey(rights: Database['public']['Enums']['key_mode'][], usePostgres = false) {
+  const subMiddlewareKey = honoFactory.createMiddleware(async (c, next) => {
+    // Check if IP is rate limited due to failed auth attempts
+    const ipRateLimited = await isIPRateLimited(c)
+    if (ipRateLimited.limited) {
+      return simpleRateLimit({ reason: 'too_many_failed_auth_attempts', ...buildRateLimitInfo(ipRateLimited.resetAt) })
+    }
+
+    const { appkeyString, apikeyString, key } = resolveKeyHeaders(c)
+    const subkey_id = await getSubkeyId(c)
+
+    cloudlog({
+      requestId: c.get('requestId'),
+      message: 'middlewareKey - checking authorization',
+      method: c.req.method,
+      url: c.req.url,
+      hasCapgkey: !!appkeyString,
+      hasAuthorization: !!apikeyString,
+      hasKey: !!key,
+      usePostgres,
+    })
+    if (!key) {
+      cloudlog({ requestId: c.get('requestId'), message: 'No key provided', method: c.req.method, url: c.req.url })
+      // Record failed auth attempt - await to ensure accurate counting
+      await recordFailedAuth(c)
+      return quickError(401, 'no_key_provided', 'No key provided')
+    }
+
+    const apikey = await resolveApiKey(c, key, rights, usePostgres)
+
+    if (!apikey) {
+      cloudlog({ requestId: c.get('requestId'), message: 'Invalid apikey', keyPrefix: maskSecret(key), method: c.req.method, url: c.req.url })
+      // Record failed auth attempt - await to ensure accurate counting
+      await recordFailedAuth(c)
+      return quickError(401, 'invalid_apikey', 'Invalid apikey')
+    }
+
+    // Record API usage first, then check if rate limited
+    await recordAPIKeyUsage(c, apikey.id)
+
+    // Check if API key is rate limited after recording usage
+    const apiKeyRateLimited = await isAPIKeyRateLimited(c, apikey.id)
+    if (apiKeyRateLimited.limited) {
+      return simpleRateLimit({ reason: 'api_key_rate_limit_exceeded', apikey_id: apikey.id, ...buildRateLimitInfo(apiKeyRateLimited.resetAt) })
+    }
+
+    // Set auth context for RBAC (can be overridden by subkey below)
+    setApiKeyAuthContext(c, apikey, key)
+
+    if (subkey_id !== null) {
+      const subkey = await resolveSubkey(c, subkey_id, rights, usePostgres, apikey.user_id)
+
+      if (!subkey) {
+        cloudlog({ requestId: c.get('requestId'), message: 'Invalid subkey', subkey_id })
+        return quickError(401, 'invalid_subkey', 'Invalid subkey')
+      }
+      const userError = validateSubkeyUser(c, subkey, apikey)
+      if (userError) {
+        return userError
+      }
+      const limitError = validateSubkeyLimits(c, subkey)
+      if (limitError) {
+        return limitError
+      }
+      assertSubkeyHasPlaintextSecret(c, subkey)
+      // Override auth context with subkey for RBAC
+      setSubkeyAuthContext(c, apikey.user_id, subkey, subkey.key)
+    }
+    await next()
+  })
+  return subMiddlewareKey
+}
